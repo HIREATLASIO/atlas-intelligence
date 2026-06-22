@@ -1,0 +1,46 @@
+{
+  "name": "mcp-token-sentinel",
+  "version": "1.0.0",
+  "description": "A production-grade Model Context Protocol (MCP) server that optimizes local repository context for terminal agents by stripping boilerplate, minifying text buffers, and generating hyper-efficient token maps to preserve context quotas.",
+  "license": "MIT",
+  "type": "module",
+  "author": "mcp-token-sentinel contributors",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "claude",
+    "claude-code",
+    "tokens",
+    "context-window",
+    "llm",
+    "developer-tools"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "mcp-token-sentinel": "./dist/index.js"
+  },
+  "main": "./dist/index.js",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "clean": "rm -rf dist",
+    "rebuild": "npm run clean && npm run build",
+    "prepare": "npm run build",
+    "start": "node dist/index.js",
+    "dev": "tsc -p tsconfig.json --watch",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "typescript": "^5.5.0"
+  }
+}
