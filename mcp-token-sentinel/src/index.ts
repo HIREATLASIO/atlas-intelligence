@@ -34,12 +34,13 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promises as fs, type Dirent } from "node:fs";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
-const SERVER_NAME = "mcp-token-sentinel";
-const SERVER_VERSION = "1.0.0";
+export const SERVER_NAME = "mcp-token-sentinel";
+export const SERVER_VERSION = "1.0.0";
 
 /* -------------------------------------------------------------------------- */
 /*  Ignore matrix                                                             */
@@ -148,7 +149,7 @@ const BINARY_EXTENSIONS: ReadonlySet<string> = new Set([
 /*  Language categorization                                                   */
 /* -------------------------------------------------------------------------- */
 
-type LanguageCategory = "c-family" | "css" | "hash" | "html" | "plain";
+export type LanguageCategory = "c-family" | "css" | "hash" | "html" | "plain";
 
 /** Extensions that use C-style `//` and block comments and string literals. */
 const C_FAMILY_EXTENSIONS: ReadonlySet<string> = new Set([
@@ -222,7 +223,7 @@ const HTML_EXTENSIONS: ReadonlySet<string> = new Set([
   ".svelte",
 ]);
 
-function categorizeLanguage(extension: string): LanguageCategory {
+export function categorizeLanguage(extension: string): LanguageCategory {
   const ext = extension.toLowerCase();
   if (C_FAMILY_EXTENSIONS.has(ext)) {
     return "c-family";
@@ -251,7 +252,7 @@ function categorizeLanguage(extension: string): LanguageCategory {
  * The blend keeps the error low across both prose and source code, where a
  * pure chars/4 estimate tends to drift.
  */
-function estimateTokens(text: string): number {
+export function estimateTokens(text: string): number {
   if (text.length === 0) {
     return 0;
   }
@@ -273,7 +274,7 @@ type CFamilyState = "code" | "line" | "block" | "single" | "double" | "template"
  * double-quote, and template-literal string boundaries. Newlines inside block
  * comments are preserved so downstream line accounting stays stable.
  */
-function stripCFamilyComments(source: string, allowLineComments: boolean): string {
+export function stripCFamilyComments(source: string, allowLineComments: boolean): string {
   let out = "";
   let state: CFamilyState = "code";
   let i = 0;
@@ -376,7 +377,7 @@ function stripCFamilyComments(source: string, allowLineComments: boolean): strin
 type HashState = "code" | "comment" | "single" | "double";
 
 /** Strip `#` line comments while respecting quoted strings. */
-function stripHashComments(source: string): string {
+export function stripHashComments(source: string): string {
   let out = "";
   let state: HashState = "code";
   let i = 0;
@@ -445,12 +446,12 @@ function stripHashComments(source: string): string {
 }
 
 /** Strip HTML/XML comments. */
-function stripHtmlComments(source: string): string {
+export function stripHtmlComments(source: string): string {
   return source.replace(/<!--[\s\S]*?-->/g, "");
 }
 
 /** Collapse redundant whitespace and drop blank lines. */
-function collapseWhitespace(source: string): string {
+export function collapseWhitespace(source: string): string {
   return source
     .split("\n")
     .map((line) => line.replace(/[\t ]+/g, " ").trimEnd().trimStart())
@@ -459,7 +460,7 @@ function collapseWhitespace(source: string): string {
 }
 
 /** Produce a minified representation appropriate for the file's language. */
-function minify(source: string, category: LanguageCategory): string {
+export function minify(source: string, category: LanguageCategory): string {
   switch (category) {
     case "c-family":
       return collapseWhitespace(stripCFamilyComments(source, true));
@@ -578,7 +579,7 @@ interface FileSummary {
   readonly preview?: string;
 }
 
-interface OptimizeResult {
+export interface OptimizeResult {
   readonly tool: "optimize_codebase_context";
   readonly targetDirectory: string;
   readonly scannedFiles: number;
@@ -594,7 +595,7 @@ interface OptimizeResult {
   readonly files: readonly FileSummary[];
 }
 
-interface OptimizeArgs {
+export interface OptimizeArgs {
   readonly targetDirectory: string;
   readonly maxFileSizeBytes: number;
   readonly maxFiles: number;
@@ -610,7 +611,7 @@ function roundPercent(part: number, whole: number): number {
   return Math.round((part / whole) * 1000) / 10;
 }
 
-async function runOptimizeCodebaseContext(
+export async function runOptimizeCodebaseContext(
   args: OptimizeArgs,
 ): Promise<OptimizeResult> {
   const resolvedTarget = path.resolve(args.targetDirectory);
@@ -739,7 +740,7 @@ interface DeltaEntry {
   fingerprint: string | null;
 }
 
-interface DeltaResult {
+export interface DeltaResult {
   readonly tool: "calculate_context_delta";
   readonly repositoryDirectory: string;
   readonly branch: string;
@@ -753,7 +754,7 @@ interface DeltaResult {
   readonly reindexHint: string;
 }
 
-interface DeltaArgs {
+export interface DeltaArgs {
   readonly repositoryDirectory: string;
   readonly includeStaged: boolean;
   readonly includeUntracked: boolean;
@@ -816,7 +817,7 @@ function ensureEntry(matrix: Map<string, DeltaEntry>, file: string): DeltaEntry 
   return created;
 }
 
-async function runCalculateContextDelta(args: DeltaArgs): Promise<DeltaResult> {
+export async function runCalculateContextDelta(args: DeltaArgs): Promise<DeltaResult> {
   const resolvedRepo = path.resolve(args.repositoryDirectory);
 
   try {
@@ -1105,7 +1106,7 @@ function optionalExtensionSet(args: RawArgs, key: string): ReadonlySet<string> |
 /*  Tool definitions                                                          */
 /* -------------------------------------------------------------------------- */
 
-const TOOLS: readonly Tool[] = [
+export const TOOLS: readonly Tool[] = [
   {
     name: "optimize_codebase_context",
     description:
@@ -1199,7 +1200,12 @@ function errorResult(message: string): CallToolResult {
   };
 }
 
-async function main(): Promise<void> {
+/**
+ * Build a fully wired MCP server instance with both tool handlers registered.
+ * Exported so tests and embedders can construct the server without starting a
+ * stdio transport.
+ */
+export function createServer(): Server {
   const server = new Server(
     { name: SERVER_NAME, version: SERVER_VERSION },
     { capabilities: { tools: {} } },
@@ -1253,13 +1259,29 @@ async function main(): Promise<void> {
     }
   });
 
+  return server;
+}
+
+/** Start the server over stdio. */
+export async function main(): Promise<void> {
+  const server = createServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);
   process.stderr.write(`${SERVER_NAME} v${SERVER_VERSION} running on stdio\n`);
 }
 
-main().catch((error: unknown) => {
-  const message = error instanceof Error ? error.stack ?? error.message : String(error);
-  process.stderr.write(`Fatal error starting ${SERVER_NAME}: ${message}\n`);
-  process.exitCode = 1;
-});
+/**
+ * Only auto-start when executed directly as the program entry point. When this
+ * module is imported (by tests or the example client) the server is not started.
+ */
+const invokedDirectly =
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (invokedDirectly) {
+  main().catch((error: unknown) => {
+    const message = error instanceof Error ? error.stack ?? error.message : String(error);
+    process.stderr.write(`Fatal error starting ${SERVER_NAME}: ${message}\n`);
+    process.exitCode = 1;
+  });
+}
