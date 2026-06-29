@@ -476,6 +476,125 @@ export function minify(source: string, category: LanguageCategory): string {
 }
 
 /* -------------------------------------------------------------------------- */
+/*  Symbol outline extraction                                                 */
+/* -------------------------------------------------------------------------- */
+
+/** Structural categories the outline extractor can recognize. */
+export type SymbolKind =
+  | "import"
+  | "class"
+  | "interface"
+  | "enum"
+  | "type"
+  | "struct"
+  | "trait"
+  | "function"
+  | "constant"
+  | "module";
+
+export interface OutlineSymbol {
+  readonly kind: SymbolKind;
+  /** Declared identifier, or "" for imports and other unnamed forms. */
+  readonly name: string;
+  /** 1-based line number in the original source. */
+  readonly line: number;
+  /** Normalized, length-bounded signature line. */
+  readonly signature: string;
+}
+
+interface OutlinePattern {
+  readonly kind: SymbolKind;
+  readonly re: RegExp;
+}
+
+/**
+ * Declaration patterns for C-family languages. Deliberately broad so a single
+ * pass catches the common forms across JS/TS, Go, Rust, Java, C#, C/C++, etc.
+ * Order matters: the first matching pattern wins for a given line.
+ */
+const C_FAMILY_OUTLINE: readonly OutlinePattern[] = [
+  { kind: "import", re: /^(?:import\b|#include\b|using\s|use\s)/ },
+  {
+    kind: "class",
+    re: /^(?:export\s+)?(?:default\s+)?(?:public\s+|private\s+|protected\s+|abstract\s+|final\s+|sealed\s+)*class\s+([A-Za-z_$][\w$]*)/,
+  },
+  { kind: "interface", re: /^(?:export\s+)?(?:public\s+)?interface\s+([A-Za-z_$][\w$]*)/ },
+  { kind: "enum", re: /^(?:export\s+)?(?:public\s+)?(?:const\s+)?enum\s+([A-Za-z_$][\w$]*)/ },
+  { kind: "type", re: /^(?:export\s+)?(?:declare\s+)?type\s+([A-Za-z_$][\w$]*)/ },
+  { kind: "struct", re: /^(?:export\s+)?(?:pub\s+)?struct\s+([A-Za-z_$][\w$]*)/ },
+  { kind: "trait", re: /^(?:pub\s+)?trait\s+([A-Za-z_$][\w$]*)/ },
+  {
+    kind: "function",
+    re: /^(?:export\s+)?(?:default\s+)?(?:public\s+|private\s+|protected\s+|static\s+)*(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/,
+  },
+  { kind: "function", re: /^(?:pub\s+)?(?:pub\([^)]*\)\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_$][\w$]*)/ },
+  { kind: "function", re: /^func\s+(?:\([^)]*\)\s+)?([A-Za-z_$][\w$]*)/ },
+  { kind: "constant", re: /^export\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*)/ },
+];
+
+/** Declaration patterns for `#`-comment languages (Python, Ruby, shell). */
+const HASH_OUTLINE: readonly OutlinePattern[] = [
+  { kind: "import", re: /^(?:import\s|from\s+\S+\s+import\b|require(?:_relative)?\b)/ },
+  { kind: "class", re: /^class\s+([A-Za-z_]\w*)/ },
+  { kind: "module", re: /^module\s+([A-Za-z_]\w*)/ },
+  { kind: "function", re: /^(?:async\s+)?def\s+([A-Za-z_]\w*)/ },
+];
+
+const SIGNATURE_LIMIT = 200;
+
+/** Normalize and length-bound a declaration line for compact display. */
+function normalizeSignature(line: string): string {
+  const normalized = line.replace(/\s+/g, " ").replace(/\s*\{\s*$/, "").trim();
+  return normalized.length > SIGNATURE_LIMIT
+    ? `${normalized.slice(0, SIGNATURE_LIMIT - 1)}…`
+    : normalized;
+}
+
+/**
+ * Extract a heuristic structural outline (the "skeleton") of a source buffer:
+ * imports plus top-level and nested declarations. Comments are stripped first
+ * using the language-aware strippers so commented-out code never registers as a
+ * real symbol; the strippers preserve newlines so reported line numbers stay
+ * accurate. Non-code categories (css/html/plain) yield no symbols.
+ */
+export function extractOutline(source: string, category: LanguageCategory): OutlineSymbol[] {
+  let scannable: string;
+  let patterns: readonly OutlinePattern[];
+
+  if (category === "c-family") {
+    scannable = stripCFamilyComments(source, true);
+    patterns = C_FAMILY_OUTLINE;
+  } else if (category === "hash") {
+    scannable = stripHashComments(source);
+    patterns = HASH_OUTLINE;
+  } else {
+    return [];
+  }
+
+  const symbols: OutlineSymbol[] = [];
+  const lines = scannable.split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = (lines[i] ?? "").trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    for (const pattern of patterns) {
+      const match = trimmed.match(pattern.re);
+      if (match !== null) {
+        symbols.push({
+          kind: pattern.kind,
+          name: match[1] ?? "",
+          line: i + 1,
+          signature: normalizeSignature(trimmed),
+        });
+        break;
+      }
+    }
+  }
+  return symbols;
+}
+
+/* -------------------------------------------------------------------------- */
 /*  Filesystem helpers                                                        */
 /* -------------------------------------------------------------------------- */
 
@@ -1029,6 +1148,158 @@ function distributeDiffTokens(
 }
 
 /* -------------------------------------------------------------------------- */
+/*  Tool: extract_symbol_outline                                             */
+/* -------------------------------------------------------------------------- */
+
+interface FileOutline {
+  readonly path: string;
+  readonly extension: string;
+  readonly language: LanguageCategory;
+  readonly symbolCount: number;
+  readonly rawTokens: number;
+  readonly outlineTokens: number;
+  readonly savedPercent: number;
+  readonly truncated: boolean;
+  readonly fingerprint: string;
+  readonly symbols: readonly OutlineSymbol[];
+}
+
+export interface OutlineToolResult {
+  readonly tool: "extract_symbol_outline";
+  readonly targetDirectory: string;
+  readonly scannedFiles: number;
+  readonly filesWithSymbols: number;
+  readonly totalSymbols: number;
+  readonly skippedLargeFiles: number;
+  readonly skippedBinaryFiles: number;
+  readonly totals: {
+    readonly rawTokens: number;
+    readonly outlineTokens: number;
+    readonly savedTokens: number;
+    readonly savedPercent: number;
+  };
+  readonly files: readonly FileOutline[];
+}
+
+export interface OutlineToolArgs {
+  readonly targetDirectory: string;
+  readonly maxFileSizeBytes: number;
+  readonly maxFiles: number;
+  readonly includeExtensions: ReadonlySet<string> | null;
+  readonly maxSymbolsPerFile: number;
+}
+
+export async function runExtractSymbolOutline(
+  args: OutlineToolArgs,
+): Promise<OutlineToolResult> {
+  const resolvedTarget = path.resolve(args.targetDirectory);
+
+  let rootStat: Awaited<ReturnType<typeof fs.stat>>;
+  try {
+    rootStat = await fs.stat(resolvedTarget);
+  } catch {
+    throw new McpError(
+      ErrorCode.InvalidParams,
+      `targetDirectory does not exist: ${resolvedTarget}`,
+    );
+  }
+  if (!rootStat.isDirectory()) {
+    throw new McpError(
+      ErrorCode.InvalidParams,
+      `targetDirectory is not a directory: ${resolvedTarget}`,
+    );
+  }
+
+  const candidates = await collectFiles(resolvedTarget, {
+    maxFiles: args.maxFiles,
+    includeExtensions: args.includeExtensions,
+  });
+
+  const files: FileOutline[] = [];
+  let scannedFiles = 0;
+  let skippedLargeFiles = 0;
+  let skippedBinaryFiles = 0;
+  let totalSymbols = 0;
+  let totalRaw = 0;
+  let totalOutline = 0;
+
+  for (const absolutePath of candidates) {
+    let buffer: Buffer;
+    try {
+      const stat = await fs.stat(absolutePath);
+      if (stat.size > args.maxFileSizeBytes) {
+        skippedLargeFiles += 1;
+        continue;
+      }
+      buffer = await fs.readFile(absolutePath);
+    } catch {
+      continue;
+    }
+
+    if (isProbablyBinary(buffer)) {
+      skippedBinaryFiles += 1;
+      continue;
+    }
+
+    const content = buffer.toString("utf8");
+    const extension = path.extname(absolutePath).toLowerCase();
+    const language = categorizeLanguage(extension);
+
+    const allSymbols = extractOutline(content, language);
+    scannedFiles += 1;
+    if (allSymbols.length === 0) {
+      continue;
+    }
+
+    const truncated = allSymbols.length > args.maxSymbolsPerFile;
+    const symbols = truncated ? allSymbols.slice(0, args.maxSymbolsPerFile) : allSymbols;
+
+    const rawTokens = estimateTokens(content);
+    const outlineTokens = estimateTokens(symbols.map((s) => s.signature).join("\n"));
+    const relativePath =
+      path.relative(resolvedTarget, absolutePath) || path.basename(absolutePath);
+
+    files.push({
+      path: relativePath,
+      extension: extension === "" ? "(none)" : extension,
+      language,
+      symbolCount: symbols.length,
+      rawTokens,
+      outlineTokens,
+      savedPercent: roundPercent(Math.max(0, rawTokens - outlineTokens), rawTokens),
+      truncated,
+      fingerprint: shortHash(buffer),
+      symbols,
+    });
+
+    totalSymbols += symbols.length;
+    totalRaw += rawTokens;
+    totalOutline += outlineTokens;
+  }
+
+  files.sort((a, b) => b.symbolCount - a.symbolCount);
+
+  const totalSaved = Math.max(0, totalRaw - totalOutline);
+
+  return {
+    tool: "extract_symbol_outline",
+    targetDirectory: resolvedTarget,
+    scannedFiles,
+    filesWithSymbols: files.length,
+    totalSymbols,
+    skippedLargeFiles,
+    skippedBinaryFiles,
+    totals: {
+      rawTokens: totalRaw,
+      outlineTokens: totalOutline,
+      savedTokens: totalSaved,
+      savedPercent: roundPercent(totalSaved, totalRaw),
+    },
+    files,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
 /*  Argument parsing                                                          */
 /* -------------------------------------------------------------------------- */
 
@@ -1176,6 +1447,48 @@ export const TOOLS: readonly Tool[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: "extract_symbol_outline",
+    description:
+      "Scan a local directory and return a compact structural outline (the " +
+      "code 'skeleton') of each file: imports plus class, interface, type, " +
+      "enum, struct, trait, function, and exported-constant declarations with " +
+      "their line numbers. Comments are stripped first so commented-out code is " +
+      "never reported. Load this map instead of full file bodies to understand " +
+      "a codebase's shape at a fraction of the token cost.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        targetDirectory: {
+          type: "string",
+          description: "Absolute or relative path to the directory to scan.",
+        },
+        maxFileSizeBytes: {
+          type: "number",
+          description: "Skip files larger than this many bytes. Default 1000000.",
+        },
+        maxFiles: {
+          type: "number",
+          description: "Maximum number of files to include. Default 5000.",
+        },
+        includeExtensions: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional allow-list of file extensions (e.g. [\".ts\", \".py\"]). " +
+            "When omitted, all non-binary, non-ignored files are scanned.",
+        },
+        maxSymbolsPerFile: {
+          type: "number",
+          description:
+            "Cap symbols reported per file; remaining are dropped and the file " +
+            "is flagged truncated. Default 500.",
+        },
+      },
+      required: ["targetDirectory"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 /* -------------------------------------------------------------------------- */
@@ -1246,6 +1559,23 @@ export function createServer(): Server {
           `Detected ${result.changedFiles} changed file(s) on branch ` +
           `${result.branch}. Estimated ${result.totals.estimatedDeltaTokens} ` +
           `delta tokens.`;
+        return jsonResult(result, header);
+      }
+
+      if (name === "extract_symbol_outline") {
+        const parsed: OutlineToolArgs = {
+          targetDirectory: requireString(args, "targetDirectory"),
+          maxFileSizeBytes: optionalNumber(args, "maxFileSizeBytes", 1_000_000),
+          maxFiles: Math.floor(optionalNumber(args, "maxFiles", 5000)),
+          includeExtensions: optionalExtensionSet(args, "includeExtensions"),
+          maxSymbolsPerFile: Math.floor(optionalNumber(args, "maxSymbolsPerFile", 500)),
+        };
+        const result = await runExtractSymbolOutline(parsed);
+        const header =
+          `Outlined ${result.totalSymbols} symbol(s) across ` +
+          `${result.filesWithSymbols} of ${result.scannedFiles} scanned file(s) in ` +
+          `${result.targetDirectory}. Estimated ${result.totals.savedTokens} tokens saved ` +
+          `(${result.totals.savedPercent}% reduction vs. full file bodies).`;
         return jsonResult(result, header);
       }
 

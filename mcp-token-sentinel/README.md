@@ -16,6 +16,7 @@
 - [Tools](#tools)
   - [`optimize_codebase_context`](#optimize_codebase_context)
   - [`calculate_context_delta`](#calculate_context_delta)
+  - [`extract_symbol_outline`](#extract_symbol_outline)
 - [Programmatic execution](#programmatic-execution)
 - [Development](#development)
 - [Contributing](#contributing)
@@ -29,13 +30,14 @@ LLM coding agents pay for every token they read. A naive `read the whole repo`
 strategy burns the context window on lockfiles, build artifacts, vendored code,
 comments, and whitespace — leaving less room for actual reasoning.
 
-`mcp-token-sentinel` sits between the agent and the filesystem and answers two
+`mcp-token-sentinel` sits between the agent and the filesystem and answers three
 questions cheaply and deterministically:
 
 1. **What is worth loading, and how small can it get?**
-2. **What actually changed since I last looked?**
+2. **What does the code's structure look like without reading every line?**
+3. **What actually changed since I last looked?**
 
-Both answers are returned as compact, structured JSON the agent can act on
+Every answer is returned as compact, structured JSON the agent can act on
 without re-reading the underlying files.
 
 ---
@@ -48,26 +50,19 @@ without re-reading the underlying files.
 │  (Claude Code)   │  ◀───────────────────────────────   │      MCP Server         │
 └──────────────────┘        tool results (JSON)          └───────────┬────────────┘
                                                                        │
-                                  ┌────────────────────────────────────┼────────────────────────────────────┐
-                                  ▼                                    ▼                                     ▼
-                        ┌──────────────────┐               ┌────────────────────┐                ┌────────────────────┐
-                        │  Ignore Matrix   │               │  Minify Engine     │                │  Git Delta Engine  │
-                        │  dirs / files /  │               │  language-aware    │                │  numstat + diff +  │
-                        │  binary exts     │               │  comment stripping │                │  fingerprints      │
-                        └──────────────────┘               └────────────────────┘                └────────────────────┘
-                                  │                                    │                                     │
-                                  └──────────────┬─────────────────────┴───────────────┬─────────────────────┘
-                                                 ▼                                       ▼
-                                       ┌────────────────────┐                 ┌────────────────────┐
-                                       │  Token Estimator   │                 │  State Matrix       │
-                                       │  blended BPE heur.  │                 │  per-file deltas    │
-                                       └────────────────────┘                 └────────────────────┘
+          ┌──────────────────┬──────────────────┼──────────────────┬──────────────────┐
+          ▼                  ▼                  ▼                  ▼                  ▼
+ ┌────────────────┐ ┌────────────────┐ ┌────────────────┐ ┌────────────────┐ ┌────────────────┐
+ │  Ignore Matrix │ │  Minify Engine │ │ Outline Engine │ │  Git Delta     │ │ Token Estimator│
+ │  dirs / files /│ │  language-aware│ │  symbol-level  │ │  Engine        │ │  blended BPE   │
+ │  binary exts   │ │  comment strip │ │  skeletonizer  │ │  numstat+diff  │ │  heuristic     │
+ └────────────────┘ └────────────────┘ └────────────────┘ └────────────────┘ └────────────────┘
 ```
 
 The server is intentionally **dependency-light**: the only runtime dependency is
-the official MCP SDK. The ignore matrix, language-aware minifier, token
-estimator, and git delta engine are all implemented in-process with zero
-external services and no network access.
+the official MCP SDK. The ignore matrix, language-aware minifier, symbol-outline
+engine, token estimator, and git delta engine are all implemented in-process
+with zero external services and no network access.
 
 ---
 
@@ -77,9 +72,11 @@ external services and no network access.
 | ---------------------------------- | --------------------------------------------------------------------------- | ----------------------------- |
 | Strict ignore matrix               | Skips `node_modules`, build output, VCS dirs, lockfiles, and binary assets  | `optimize_codebase_context`   |
 | Language-aware minification        | String-safe comment stripping for C-family, hash, CSS, and HTML languages   | `optimize_codebase_context`   |
-| Deterministic token estimation     | Dependency-free blended BPE heuristic for raw vs. optimized buffers         | both                          |
-| Content fingerprints               | SHA-256 short hashes so agents can cache and skip unchanged files           | both                          |
+| Deterministic token estimation     | Dependency-free blended BPE heuristic for raw vs. optimized buffers         | all                           |
+| Content fingerprints               | SHA-256 short hashes so agents can cache and skip unchanged files           | all                           |
 | Compressed structural summaries    | Per-file size, line, token, and savings metrics sorted by impact            | `optimize_codebase_context`   |
+| Symbol-level outlines              | Heuristic code skeleton (imports, classes, functions, types) with line nums | `extract_symbol_outline`      |
+| Comment-safe extraction            | Strips comments before scanning so commented-out code is never reported     | `extract_symbol_outline`      |
 | Git working-tree delta             | Staged, unstaged, and untracked changes folded into one state matrix        | `calculate_context_delta`     |
 | Redundant re-index prevention      | Per-file fingerprints + reindex hint to avoid re-tokenizing unchanged files | `calculate_context_delta`     |
 | stdio transport                    | Clean JSON-RPC stream on stdout, diagnostics on stderr                      | server                        |
@@ -224,6 +221,69 @@ an agent only re-indexes what moved.
 }
 ```
 
+### `extract_symbol_outline`
+
+Scans a directory and returns a compact structural **outline** — the code
+"skeleton" — of each file: imports plus class, interface, type, enum, struct,
+trait, function, and exported-constant declarations, each with its line number.
+Comments are stripped first (using the same string-safe strippers as the
+minifier), so commented-out code is never mistaken for a real symbol. Load this
+map instead of full file bodies to understand a codebase's shape at a fraction
+of the token cost.
+
+Recognition is heuristic and dependency-free: a single language-aware pass over
+each buffer. C-family patterns cover the common forms across JS/TS, Go, Rust,
+Java, C#, and C/C++; the hash pass covers Python, Ruby, and shell. Non-code
+files (CSS, HTML, plain text) yield no symbols.
+
+**Input**
+
+| Field                | Type       | Required | Default     | Description                                                  |
+| -------------------- | ---------- | -------- | ----------- | ------------------------------------------------------------ |
+| `targetDirectory`    | `string`   | yes      | —           | Directory to scan (absolute or relative).                    |
+| `maxFileSizeBytes`   | `number`   | no       | `1000000`   | Skip files larger than this.                                 |
+| `maxFiles`           | `number`   | no       | `5000`      | Cap on the number of files scanned.                          |
+| `includeExtensions`  | `string[]` | no       | all         | Allow-list of extensions, e.g. `[".ts", ".py"]`.             |
+| `maxSymbolsPerFile`  | `number`   | no       | `500`       | Cap symbols per file; overflow is dropped and flagged.       |
+
+**Example result (abridged)**
+
+```json
+{
+  "tool": "extract_symbol_outline",
+  "targetDirectory": "/repo/src",
+  "scannedFiles": 42,
+  "filesWithSymbols": 31,
+  "totalSymbols": 187,
+  "skippedLargeFiles": 0,
+  "skippedBinaryFiles": 0,
+  "totals": {
+    "rawTokens": 51200,
+    "outlineTokens": 9100,
+    "savedTokens": 42100,
+    "savedPercent": 82.2
+  },
+  "files": [
+    {
+      "path": "server/handlers.ts",
+      "extension": ".ts",
+      "language": "c-family",
+      "symbolCount": 12,
+      "rawTokens": 2310,
+      "outlineTokens": 360,
+      "savedPercent": 84.4,
+      "truncated": false,
+      "fingerprint": "9f1c2a7b5e0d",
+      "symbols": [
+        { "kind": "import", "name": "", "line": 1, "signature": "import { Router } from \"express\"" },
+        { "kind": "class", "name": "HandlerRegistry", "line": 14, "signature": "export class HandlerRegistry" },
+        { "kind": "function", "name": "register", "line": 28, "signature": "export function register(route: Route): void" }
+      ]
+    }
+  ]
+}
+```
+
 ---
 
 ## Programmatic execution
@@ -252,6 +312,13 @@ const optimized = await client.callTool({
   arguments: { targetDirectory: "./src", includeExtensions: [".ts"] },
 });
 console.log(optimized.content);
+
+// Extract a structural outline (the code skeleton).
+const outline = await client.callTool({
+  name: "extract_symbol_outline",
+  arguments: { targetDirectory: "./src", includeExtensions: [".ts", ".py"] },
+});
+console.log(outline.content);
 
 // Compute the working-tree delta.
 const delta = await client.callTool({
@@ -300,7 +367,8 @@ Contributions are warmly welcomed — this project is built to be easy to extend
 
 - Add per-language minifiers for additional ecosystems.
 - Add a configurable, project-local ignore file (`.sentinelignore`).
-- Add unit tests for the token estimator and comment strippers.
+- Teach the outline engine additional declaration forms (decorators, nested
+  methods, C/C++ free functions).
 
 Please be respectful and constructive in all interactions. We aim for a friendly,
 high-signal collaboration environment.

@@ -8,10 +8,12 @@ import {
   collapseWhitespace,
   createServer,
   estimateTokens,
+  extractOutline,
   minify,
   stripCFamilyComments,
   stripHtmlComments,
   type LanguageCategory,
+  type OutlineSymbol,
 } from "../index.js";
 
 describe("server initialization", () => {
@@ -28,11 +30,12 @@ describe("server initialization", () => {
     expect(typeof server.setRequestHandler).toBe("function");
   });
 
-  it("registers exactly the two foundational tools", () => {
+  it("registers exactly the three foundational tools", () => {
     const names = TOOLS.map((tool) => tool.name);
     expect(names).toContain("optimize_codebase_context");
     expect(names).toContain("calculate_context_delta");
-    expect(names).toHaveLength(2);
+    expect(names).toContain("extract_symbol_outline");
+    expect(names).toHaveLength(3);
   });
 
   it("declares a valid input schema for every tool", () => {
@@ -152,5 +155,113 @@ describe("token estimation", () => {
     const small = "a = 1";
     const large = small.repeat(50);
     expect(estimateTokens(large)).toBeGreaterThan(estimateTokens(small));
+  });
+});
+
+describe("symbol outline extraction", () => {
+  const byName = (symbols: readonly OutlineSymbol[], name: string): OutlineSymbol | undefined =>
+    symbols.find((s) => s.name === name);
+
+  it("extracts TypeScript/JS declarations with accurate line numbers", () => {
+    const source = [
+      'import { readFile } from "node:fs";', // line 1
+      "", // 2
+      "export interface Config {", // 3
+      "  debug: boolean;", // 4
+      "}", // 5
+      "", // 6
+      "export type Handler = (c: Config) => void;", // 7
+      "", // 8
+      "export class Engine {", // 9
+      "  run() {}", // 10
+      "}", // 11
+      "", // 12
+      "export function boot(): void {}", // 13
+      "", // 14
+      "export const VERSION = 3;", // 15
+    ].join("\n");
+
+    const symbols = extractOutline(source, "c-family");
+    const kinds = symbols.map((s) => `${s.kind}:${s.name}`);
+
+    expect(kinds).toEqual([
+      "import:",
+      "interface:Config",
+      "type:Handler",
+      "class:Engine",
+      "function:boot",
+      "constant:VERSION",
+    ]);
+    expect(byName(symbols, "Engine")?.line).toBe(9);
+    expect(byName(symbols, "VERSION")?.line).toBe(15);
+  });
+
+  it("never reports declarations that live inside comments", () => {
+    const source = [
+      "// export function ghost() {}",
+      "/* class Phantom {} */",
+      "export function real() {}",
+    ].join("\n");
+
+    const symbols = extractOutline(source, "c-family");
+
+    expect(symbols).toHaveLength(1);
+    expect(symbols[0]?.name).toBe("real");
+    expect(symbols[0]?.line).toBe(3);
+  });
+
+  it("recognizes Go, Rust, and Java forms within the c-family pass", () => {
+    const go = extractOutline("func (s *Server) Start() error {", "c-family");
+    expect(go[0]).toMatchObject({ kind: "function", name: "Start" });
+
+    const rust = extractOutline("pub async fn handle(req: Req) -> Resp {", "c-family");
+    expect(rust[0]).toMatchObject({ kind: "function", name: "handle" });
+
+    const rustStruct = extractOutline("pub struct Router {", "c-family");
+    expect(rustStruct[0]).toMatchObject({ kind: "struct", name: "Router" });
+
+    const java = extractOutline("public abstract class AbstractBase {", "c-family");
+    expect(java[0]).toMatchObject({ kind: "class", name: "AbstractBase" });
+  });
+
+  it("extracts Python imports, classes, and (async) functions via the hash pass", () => {
+    const source = [
+      "import os",
+      "from typing import List",
+      "",
+      "class Widget:",
+      "    def render(self):",
+      "        pass",
+      "",
+      "async def fetch(url):",
+      "    return url",
+    ].join("\n");
+
+    const symbols = extractOutline(source, "hash");
+    const kinds = symbols.map((s) => `${s.kind}:${s.name}`);
+
+    expect(kinds).toEqual([
+      "import:",
+      "import:",
+      "class:Widget",
+      "function:render",
+      "function:fetch",
+    ]);
+  });
+
+  it("normalizes signatures: collapses whitespace and drops the trailing brace", () => {
+    const symbols = extractOutline("export   function    spaced(  a ,  b ) {", "c-family");
+    expect(symbols[0]?.signature).toBe("export function spaced( a , b )");
+  });
+
+  it("returns no symbols for non-code categories", () => {
+    expect(extractOutline("body { color: red; }", "css")).toEqual([]);
+    expect(extractOutline("<div>function notCode() {}</div>", "html")).toEqual([]);
+    expect(extractOutline("just some prose about a class of problems", "plain")).toEqual([]);
+  });
+
+  it("returns an empty outline for an empty buffer", () => {
+    expect(extractOutline("", "c-family")).toEqual([]);
+    expect(extractOutline("", "hash")).toEqual([]);
   });
 });

@@ -1,8 +1,9 @@
 /**
  * mcp-token-sentinel — runnable demonstration
  * -------------------------------------------
- * This example creates a throwaway mock workspace, exercises both foundational
- * tools against it, and prints the optimized token counts to the console.
+ * This example creates a throwaway mock workspace, exercises all three
+ * foundational tools against it, and prints the optimized token counts and a
+ * structural outline to the console.
  *
  * Run it with:
  *
@@ -22,9 +23,11 @@ import { promisify } from "node:util";
 
 import {
   runCalculateContextDelta,
+  runExtractSymbolOutline,
   runOptimizeCodebaseContext,
   type DeltaResult,
   type OptimizeResult,
+  type OutlineToolResult,
 } from "../src/index.js";
 
 const execFileAsync = promisify(execFile);
@@ -66,6 +69,21 @@ const MOCK_FILES: Readonly<Record<string, string>> = {
     "",
     "feature_flags:",
     "  beta: true   # enable beta paths",
+  ].join("\n"),
+  "src/service.py": [
+    "import os",
+    "from typing import Optional",
+    "",
+    "",
+    "class Service:",
+    "    \"\"\"A tiny mock service.\"\"\"",
+    "",
+    "    def __init__(self, name: str) -> None:",
+    "        self.name = name",
+    "",
+    "    async def fetch(self, key: str) -> Optional[str]:",
+    "        # look the key up in the environment",
+    "        return os.environ.get(key)",
   ].join("\n"),
   "README.md": [
     "# Mock Project",
@@ -144,6 +162,26 @@ function printDeltaReport(result: DeltaResult): void {
   }
 }
 
+function printOutlineReport(result: OutlineToolResult): void {
+  console.log("\n=== extract_symbol_outline ===");
+  console.log(`Target directory : ${result.targetDirectory}`);
+  console.log(
+    `Symbols          : ${result.totalSymbols} across ${result.filesWithSymbols} file(s)`,
+  );
+  console.log(
+    `Tokens (raw)     : ${result.totals.rawTokens}  ->  outline: ${result.totals.outlineTokens} ` +
+      `(${result.totals.savedPercent}% reduction vs. full bodies)`,
+  );
+  console.log("\nStructural map:");
+  for (const file of result.files) {
+    console.log(`  ${file.path}  (${file.symbolCount} symbols)`);
+    for (const symbol of file.symbols) {
+      const label = symbol.name.length > 0 ? `${symbol.kind} ${symbol.name}` : symbol.kind;
+      console.log(`     L${String(symbol.line).padStart(3)}  ${label.padEnd(20)} ${symbol.signature}`);
+    }
+  }
+}
+
 async function main(): Promise<void> {
   const workspace = await createMockWorkspace();
   console.log(`Created mock workspace at: ${workspace}`);
@@ -158,6 +196,15 @@ async function main(): Promise<void> {
       previewCharLimit: 600,
     });
     printOptimizeReport(optimizeResult);
+
+    const outlineResult = await runExtractSymbolOutline({
+      targetDirectory: workspace,
+      maxFileSizeBytes: 1_000_000,
+      maxFiles: 1000,
+      includeExtensions: null,
+      maxSymbolsPerFile: 500,
+    });
+    printOutlineReport(outlineResult);
 
     const gitReady = await tryInitGitRepo(workspace);
     if (gitReady) {
